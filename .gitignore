@@ -269,3 +269,6 @@ CMakeLists.txt.user*
 
 # OpenCV cache
 .opencv_cache/
+
+# Assets
+/assets
