@@ -1,292 +1,683 @@
-"""Drone page for v2 UI."""
+"""Drone page for UI v2.1.
+
+Drone monitoring page with camera, battery, speed, altitude, telemetry, and flight instruments.
+"""
 
 from __future__ import annotations
 
 from typing import Optional
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QLCDNumber, QProgressBar
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QLabel,
+    QFrame,
+    QScrollArea,
+    QSizePolicy,
+    QProgressBar,
 )
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt
 
 from ulgen.core.theme import ThemeManager, ColorScheme
 from ulgen.utils.platform import PlatformDetector
+from ulgen.services.system_monitor import SystemMonitorService, SystemMetrics
 from ulgen.models.telemetry import TelemetryService, TelemetryData
-from ulgen.ui.components.cards import ResponsiveCard, create_card_with_theme
-from ulgen.ui.widgets.video_feed import VideoFeedWidget
+from ulgen.ui_v2.components.cards import Card, TitledCard, MetricCard, StatusCard
 from ulgen.ui.widgets.instruments import ArtificialHorizon, ClimbIndicator
 
 
-class DronePageV2(QWidget):
-    """Drone telemetry and control page for v2 UI."""
+class DroneCameraWidget(QFrame):
+    """Drone camera feed display widget."""
 
-    back_to_vehicle_requested = Signal()
-    takeoff_requested = Signal()
-    landing_requested = Signal()
-
-    def __init__(self, theme_manager: ThemeManager, platform_detector: PlatformDetector,
-                 telemetry_service: TelemetryService, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
+
+        self.setObjectName("drone_camera")
+        self.setMinimumSize(400, 280)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Header
+        header = QHBoxLayout()
+        header.setContentsMargins(12, 8, 12, 8)
+
+        self._title = QLabel("Drone Camera")
+        self._title.setObjectName("camera_title")
+        header.addWidget(self._title)
+
+        header.addStretch()
+
+        # Recording indicator
+        self._recording = QLabel("REC")
+        self._recording.setObjectName("recording_indicator")
+        header.addWidget(self._recording)
+
+        # Live indicator
+        self._status = QLabel("LIVE")
+        self._status.setObjectName("live_status")
+        header.addWidget(self._status)
+
+        layout.addLayout(header)
+
+        # Video display area
+        self._video_frame = QFrame()
+        self._video_frame.setObjectName("video_frame")
+        self._video_frame.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+
+        video_layout = QVBoxLayout(self._video_frame)
+        video_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._placeholder = QLabel("Drone Camera Feed\n(Awaiting connection)")
+        self._placeholder.setObjectName("video_placeholder")
+        self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        video_layout.addWidget(self._placeholder)
+
+        layout.addWidget(self._video_frame, 1)
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme to camera widget."""
+        self.setStyleSheet(f"""
+            QFrame#drone_camera {{
+                background-color: {colors.card_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 8px;
+            }}
+        """)
+
+        self._title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 13px;
+                font-weight: 600;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        self._recording.setStyleSheet(f"""
+            QLabel {{
+                color: #ffffff;
+                font-family: {font_family};
+                font-size: 9px;
+                font-weight: 700;
+                background-color: {colors.danger_color};
+                border-radius: 3px;
+                padding: 2px 6px;
+                margin-right: 8px;
+            }}
+        """)
+
+        self._status.setStyleSheet(f"""
+            QLabel {{
+                color: #ffffff;
+                font-family: {font_family};
+                font-size: 9px;
+                font-weight: 700;
+                background-color: {colors.success_color};
+                border-radius: 3px;
+                padding: 2px 6px;
+            }}
+        """)
+
+        self._video_frame.setStyleSheet(f"""
+            QFrame#video_frame {{
+                background-color: #000000;
+                border: none;
+                border-radius: 0 0 8px 8px;
+            }}
+        """)
+
+        self._placeholder.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_secondary};
+                font-family: {font_family};
+                font-size: 14px;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+
+class FlightInstrumentsPanel(QFrame):
+    """Panel containing flight instruments (Artificial Horizon + Climb Indicator)."""
+
+    def __init__(
+        self,
+        telemetry_service: TelemetryService,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
+        self.setObjectName("instruments_panel")
+        self.setMinimumSize(380, 320)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        # Header
+        self._title = QLabel("Flight Instruments")
+        self._title.setObjectName("panel_title")
+        layout.addWidget(self._title)
+
+        # Instruments row
+        instruments_layout = QHBoxLayout()
+        instruments_layout.setSpacing(20)
+
+        # Artificial Horizon
+        horizon_container = QVBoxLayout()
+        horizon_container.setSpacing(4)
+
+        self._artificial_horizon = ArtificialHorizon(
+            parent=self, telemetry_service=telemetry_service
+        )
+        self._artificial_horizon.setMinimumSize(250, 250)
+        horizon_container.addWidget(self._artificial_horizon)
+
+        horizon_label = QLabel("Attitude")
+        horizon_label.setObjectName("instrument_label")
+        horizon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        horizon_container.addWidget(horizon_label)
+
+        instruments_layout.addLayout(horizon_container)
+
+        # Climb Indicator
+        climb_container = QVBoxLayout()
+        climb_container.setSpacing(4)
+
+        self._climb_indicator = ClimbIndicator(
+            parent=self, telemetry_service=telemetry_service
+        )
+        self._climb_indicator.setMinimumSize(150, 250)
+        climb_container.addWidget(self._climb_indicator)
+
+        climb_label = QLabel("Climb Rate")
+        climb_label.setObjectName("instrument_label")
+        climb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        climb_container.addWidget(climb_label)
+
+        instruments_layout.addLayout(climb_container)
+
+        layout.addLayout(instruments_layout, 1)
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme to instruments panel."""
+        self.setStyleSheet(f"""
+            QFrame#instruments_panel {{
+                background-color: {colors.card_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 8px;
+            }}
+        """)
+
+        self._title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 14px;
+                font-weight: 600;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        # Instrument labels
+        for label in self.findChildren(QLabel, "instrument_label"):
+            label.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_secondary};
+                    font-family: {font_family};
+                    font-size: 11px;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+
+class DroneMetricsPanel(QFrame):
+    """Panel showing drone-specific metrics."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
+        self.setObjectName("drone_metrics")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
+
+        # Header
+        self._title = QLabel("Drone Status")
+        self._title.setObjectName("panel_title")
+        layout.addWidget(self._title)
+
+        # Battery
+        battery_section = QVBoxLayout()
+        battery_section.setSpacing(4)
+
+        battery_header = QHBoxLayout()
+        battery_label = QLabel("Battery")
+        battery_label.setObjectName("metric_label")
+        self._battery_value = QLabel("78%")
+        self._battery_value.setObjectName("metric_value")
+        battery_header.addWidget(battery_label)
+        battery_header.addStretch()
+        battery_header.addWidget(self._battery_value)
+        battery_section.addLayout(battery_header)
+
+        self._battery_bar = QProgressBar()
+        self._battery_bar.setObjectName("battery_bar")
+        self._battery_bar.setRange(0, 100)
+        self._battery_bar.setValue(78)
+        self._battery_bar.setTextVisible(False)
+        self._battery_bar.setFixedHeight(8)
+        battery_section.addWidget(self._battery_bar)
+
+        layout.addLayout(battery_section)
+
+        # Metrics grid
+        metrics_grid = QGridLayout()
+        metrics_grid.setSpacing(12)
+
+        # Speed
+        speed_layout = QVBoxLayout()
+        speed_label = QLabel("Speed")
+        speed_label.setObjectName("metric_label")
+        self._speed_value = QLabel("12.5 m/s")
+        self._speed_value.setObjectName("metric_value")
+        speed_layout.addWidget(speed_label)
+        speed_layout.addWidget(self._speed_value)
+        metrics_grid.addLayout(speed_layout, 0, 0)
+
+        # Altitude
+        altitude_layout = QVBoxLayout()
+        altitude_label = QLabel("Altitude")
+        altitude_label.setObjectName("metric_label")
+        self._altitude_value = QLabel("45.2 m")
+        self._altitude_value.setObjectName("metric_value")
+        altitude_layout.addWidget(altitude_label)
+        altitude_layout.addWidget(self._altitude_value)
+        metrics_grid.addLayout(altitude_layout, 0, 1)
+
+        # Flight time
+        flight_layout = QVBoxLayout()
+        flight_label = QLabel("Flight Time")
+        flight_label.setObjectName("metric_label")
+        self._flight_value = QLabel("08:32")
+        self._flight_value.setObjectName("metric_value")
+        flight_layout.addWidget(flight_label)
+        flight_layout.addWidget(self._flight_value)
+        metrics_grid.addLayout(flight_layout, 1, 0)
+
+        # Distance
+        distance_layout = QVBoxLayout()
+        distance_label = QLabel("Distance")
+        distance_label.setObjectName("metric_label")
+        self._distance_value = QLabel("125 m")
+        self._distance_value.setObjectName("metric_value")
+        distance_layout.addWidget(distance_label)
+        distance_layout.addWidget(self._distance_value)
+        metrics_grid.addLayout(distance_layout, 1, 1)
+
+        layout.addLayout(metrics_grid)
+        layout.addStretch()
+
+    def update_telemetry(self, data: TelemetryData) -> None:
+        """Update displays with telemetry data."""
+        self._battery_value.setText(f"{data.battery_level}%")
+        self._battery_bar.setValue(data.battery_level)
+        self._speed_value.setText(f"{data.speed:.1f} m/s")
+        self._altitude_value.setText(f"{data.altitude:.1f} m")
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme to metrics panel."""
+        self.setStyleSheet(f"""
+            QFrame#drone_metrics {{
+                background-color: {colors.card_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 8px;
+            }}
+        """)
+
+        self._title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 14px;
+                font-weight: 600;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        # All metric labels
+        for label in self.findChildren(QLabel, "metric_label"):
+            label.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_secondary};
+                    font-family: {font_family};
+                    font-size: 13px;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+        # All metric values
+        for label in self.findChildren(QLabel, "metric_value"):
+            label.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_color};
+                    font-family: {font_family};
+                    font-size: 20px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+        # Battery bar
+        self._battery_bar.setStyleSheet(f"""
+            QProgressBar {{
+                background-color: {colors.bg_color};
+                border: none;
+                border-radius: 4px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {colors.success_color};
+                border-radius: 4px;
+            }}
+        """)
+
+
+class TelemetryDataPanel(QFrame):
+    """Panel showing raw telemetry data."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
+        self.setObjectName("telemetry_panel")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        # Header
+        self._title = QLabel("Telemetry Data")
+        self._title.setObjectName("panel_title")
+        layout.addWidget(self._title)
+
+        # Data rows
+        self._data_rows = {}
+
+        data_items = [
+            ("Roll", "roll", "0.0"),
+            ("Pitch", "pitch", "0.0"),
+            ("Yaw", "yaw", "0.0"),
+            ("Heading", "heading", "0"),
+            ("GPS Sats", "gps_sats", "12"),
+            ("Signal", "signal", "95%"),
+        ]
+
+        for label, key, default in data_items:
+            row = self._create_data_row(label, default)
+            self._data_rows[key] = row
+
+        layout.addStretch()
+
+    def _create_data_row(self, label: str, value: str) -> dict:
+        """Create a data display row."""
+        parent_layout = self.layout()
+
+        row_layout = QHBoxLayout()
+        row_layout.setSpacing(8)
+
+        label_widget = QLabel(label)
+        label_widget.setObjectName("data_label")
+        row_layout.addWidget(label_widget)
+
+        row_layout.addStretch()
+
+        value_widget = QLabel(value)
+        value_widget.setObjectName("data_value")
+        row_layout.addWidget(value_widget)
+
+        if isinstance(parent_layout, QVBoxLayout):
+            parent_layout.addLayout(row_layout)
+
+        return {
+            "label": label_widget,
+            "value": value_widget,
+        }
+
+    def update_telemetry(self, data: TelemetryData) -> None:
+        """Update displays with telemetry data."""
+        if "roll" in self._data_rows:
+            self._data_rows["roll"]["value"].setText(f"{data.roll:.1f}")
+        if "pitch" in self._data_rows:
+            self._data_rows["pitch"]["value"].setText(f"{data.pitch:.1f}")
+        if "yaw" in self._data_rows:
+            self._data_rows["yaw"]["value"].setText(f"{data.yaw:.1f}")
+        if "heading" in self._data_rows:
+            self._data_rows["heading"]["value"].setText(f"{data.heading:.0f}")
+        if "signal" in self._data_rows:
+            self._data_rows["signal"]["value"].setText(f"{data.signal_strength}%")
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme to telemetry panel."""
+        self.setStyleSheet(f"""
+            QFrame#telemetry_panel {{
+                background-color: {colors.card_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 8px;
+            }}
+        """)
+
+        self._title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 14px;
+                font-weight: 600;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        # Data labels
+        for label in self.findChildren(QLabel, "data_label"):
+            label.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_secondary};
+                    font-family: {font_family};
+                    font-size: 14px;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+        # Data values
+        for label in self.findChildren(QLabel, "data_value"):
+            label.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_color};
+                    font-family: {font_family};
+                    font-size: 14px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+
+class DronePage(QWidget):
+    """Drone monitoring page."""
+
+    def __init__(
+        self,
+        theme_manager: ThemeManager,
+        platform_detector: PlatformDetector,
+        system_monitor: SystemMonitorService,
+        telemetry_service: TelemetryService,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
         self.theme_manager = theme_manager
         self.platform_detector = platform_detector
+        self.system_monitor = system_monitor
         self.telemetry_service = telemetry_service
 
         self._setup_ui()
-
-        if self.theme_manager:
-            self.theme_manager.theme_changed.connect(self._on_theme_changed)
-        if self.telemetry_service:
-            self.telemetry_service.data_updated.connect(self._update_telemetry)
+        self._connect_signals()
+        self._apply_theme()
 
     def _setup_ui(self) -> None:
-        colors = self.theme_manager.get_current_colors()
-        self.setStyleSheet(f"background-color: {colors.bg_color};")
+        """Setup drone page UI."""
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(20)
+        # Scrollable content
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setObjectName("drone_scroll")
 
-        layout.addLayout(self._create_header())
-        layout.addLayout(self._create_main_grid(), 1)
-        layout.addLayout(self._create_controls())
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(24, 24, 24, 24)
+        content_layout.setSpacing(20)
 
-    def _create_header(self) -> QHBoxLayout:
-        colors = self.theme_manager.get_current_colors()
-        font_family = self.platform_detector.get_font_family()
-
-        platform_info = self.platform_detector.get_platform_info()
-
+        # Page header
         header = QHBoxLayout()
-        left = QVBoxLayout()
-        left.setSpacing(2)
 
-        title = QLabel("DRONE CONTROL & TELEMETRY")
-        title.setFont(QFont(font_family, 22, QFont.Bold))
-        title.setStyleSheet(f"color: {colors.primary_color}; border: none;")
+        title_section = QVBoxLayout()
+        title_section.setSpacing(4)
 
-        subtitle = QLabel("Flight instrumentation and live feed")
-        subtitle.setFont(QFont(font_family, 12))
-        subtitle.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
+        self._page_title = QLabel("Drone")
+        self._page_title.setObjectName("page_title")
+        title_section.addWidget(self._page_title)
 
-        system_label = QLabel(f"Raspberry Pi 5 • {platform_info[0]}")
-        system_label.setFont(QFont(font_family, 11))
-        system_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
+        self._page_subtitle = QLabel("Drone status, telemetry, and flight instruments")
+        self._page_subtitle.setObjectName("page_subtitle")
+        title_section.addWidget(self._page_subtitle)
 
-        left.addWidget(title)
-        left.addWidget(subtitle)
-        left.addWidget(system_label)
-
-        header.addLayout(left)
+        header.addLayout(title_section)
         header.addStretch()
 
-        status = QLabel("🟢 Active Flight")
-        status.setFont(QFont(font_family, 12))
-        status.setStyleSheet(f"color: {colors.success_color}; border: none;")
-        header.addWidget(status)
+        # Status indicator
+        self._drone_status = StatusCard("Status", "Connected", True)
+        header.addWidget(self._drone_status)
 
-        return header
+        content_layout.addLayout(header)
 
-    def _create_main_grid(self) -> QGridLayout:
-        colors = self.theme_manager.get_current_colors()
-        border_radius = self.platform_detector.get_border_radius()
-        font_family = self.platform_detector.get_font_family()
+        # Main content grid
+        main_grid = QHBoxLayout()
+        main_grid.setSpacing(20)
 
-        grid = QGridLayout()
-        grid.setSpacing(20)
+        # Left column (camera + flight instruments)
+        left_column = QVBoxLayout()
+        left_column.setSpacing(16)
 
-        # Flight data card
-        self.flight_card = create_card_with_theme(ResponsiveCard, colors, border_radius)
-        flight_layout = QVBoxLayout()
-        flight_title = QLabel("Flight Data")
-        flight_title.setFont(QFont(font_family, 15, QFont.Bold))
-        flight_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        flight_layout.addWidget(flight_title)
+        # Drone camera
+        self._drone_camera = DroneCameraWidget()
+        left_column.addWidget(self._drone_camera)
 
-        lcd_grid = QGridLayout()
-        lcd_grid.setSpacing(12)
+        # Flight instruments
+        self._instruments_panel = FlightInstrumentsPanel(self.telemetry_service)
+        left_column.addWidget(self._instruments_panel)
 
-        altitude_label = QLabel("Altitude (m)")
-        altitude_label.setFont(QFont(font_family, 12, QFont.Bold))
-        altitude_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
-        self.altitude_lcd = QLCDNumber()
-        self.altitude_lcd.setDigitCount(5)
-        self.altitude_lcd.setSegmentStyle(QLCDNumber.Flat)
-        self.altitude_lcd.setStyleSheet(f"background: {colors.bg_color}; color: {colors.primary_color};")
-        self.altitude_lcd.setMinimumHeight(70)
+        main_grid.addLayout(left_column, 2)
 
-        speed_label = QLabel("Speed (km/s)")
-        speed_label.setFont(QFont(font_family, 12, QFont.Bold))
-        speed_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
-        self.speed_lcd = QLCDNumber()
-        self.speed_lcd.setDigitCount(5)
-        self.speed_lcd.setSegmentStyle(QLCDNumber.Flat)
-        self.speed_lcd.setStyleSheet(f"background: {colors.bg_color}; color: {colors.info_color};")
-        self.speed_lcd.setMinimumHeight(70)
+        # Right column (metrics + telemetry data)
+        right_column = QVBoxLayout()
+        right_column.setSpacing(16)
 
-        lcd_grid.addWidget(altitude_label, 0, 0)
-        lcd_grid.addWidget(self.altitude_lcd, 1, 0)
-        lcd_grid.addWidget(speed_label, 0, 1)
-        lcd_grid.addWidget(self.speed_lcd, 1, 1)
+        # Drone metrics
+        self._metrics_panel = DroneMetricsPanel()
+        right_column.addWidget(self._metrics_panel)
 
-        status_grid = QGridLayout()
-        status_grid.setSpacing(12)
+        # Telemetry data
+        self._telemetry_panel = TelemetryDataPanel()
+        right_column.addWidget(self._telemetry_panel)
 
-        battery_label = QLabel("Battery")
-        battery_label.setFont(QFont(font_family, 12, QFont.Bold))
-        battery_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
-        self.battery_progress = QProgressBar()
-        self.battery_progress.setRange(0, 100)
-        self.battery_progress.setValue(80)
-        self.battery_progress.setFormat("%p%")
-        self.battery_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background: {colors.bg_color};
-                border: none;
-                border-radius: 5px;
-                text-align: center;
-                height: 22px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #43a047, stop:1 #66bb6a);
-                border-radius: 5px;
-            }}
-        """)
+        right_column.addStretch()
 
-        signal_label = QLabel("Signal")
-        signal_label.setFont(QFont(font_family, 12, QFont.Bold))
-        signal_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
-        self.signal_progress = QProgressBar()
-        self.signal_progress.setRange(0, 100)
-        self.signal_progress.setValue(90)
-        self.signal_progress.setFormat("%p%")
-        self.signal_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background: {colors.bg_color};
-                border: none;
-                border-radius: 5px;
-                text-align: center;
-                height: 22px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1976d2, stop:1 #42a5f5);
-                border-radius: 5px;
-            }}
-        """)
+        main_grid.addLayout(right_column, 1)
 
-        status_grid.addWidget(battery_label, 0, 0)
-        status_grid.addWidget(self.battery_progress, 1, 0)
-        status_grid.addWidget(signal_label, 0, 1)
-        status_grid.addWidget(self.signal_progress, 1, 1)
+        content_layout.addLayout(main_grid, 1)
 
-        flight_layout.addLayout(lcd_grid)
-        flight_layout.addSpacing(10)
-        flight_layout.addLayout(status_grid)
-        flight_layout.addStretch()
-        self.flight_card.add_layout(flight_layout)
+        scroll.setWidget(content)
+        main_layout.addWidget(scroll)
 
-        # Video card
-        self.video_card = create_card_with_theme(ResponsiveCard, colors, border_radius)
-        video_layout = QVBoxLayout()
-        video_title = QLabel("Drone Camera")
-        video_title.setFont(QFont(font_family, 14, QFont.Bold))
-        video_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        self.drone_video = VideoFeedWidget(bg_color=colors.card_color)
-        video_layout.addWidget(video_title)
-        video_layout.addWidget(self.drone_video)
-        self.video_card.add_layout(video_layout)
-
-        # Instruments card
-        self.instruments_card = create_card_with_theme(ResponsiveCard, colors, border_radius)
-        instr_layout = QVBoxLayout()
-        instr_title = QLabel("Flight Instruments")
-        instr_title.setFont(QFont(font_family, 14, QFont.Bold))
-        instr_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        instr_layout.addWidget(instr_title)
-
-        instr_grid = QHBoxLayout()
-        self.horizon = ArtificialHorizon()
-        self.climb = ClimbIndicator()
-        instr_grid.addWidget(self.horizon)
-        instr_grid.addWidget(self.climb)
-
-        instr_layout.addLayout(instr_grid)
-        self.instruments_card.add_layout(instr_layout)
-
-        grid.addWidget(self.flight_card, 0, 0, 1, 3)
-        grid.addWidget(self.video_card, 1, 0, 1, 3)
-        grid.addWidget(self.instruments_card, 0, 3, 2, 3)
-
-        return grid
-
-    def _create_controls(self) -> QHBoxLayout:
-        colors = self.theme_manager.get_current_colors()
-        font_family = self.platform_detector.get_font_family()
-        border_radius = self.platform_detector.get_border_radius()
-
-        layout = QHBoxLayout()
-        layout.setSpacing(12)
-
-        self.back_btn = QPushButton("← Back to Vehicle")
-        self.takeoff_btn = QPushButton("Takeoff")
-        self.land_btn = QPushButton("Land")
-
-        for btn in (self.back_btn, self.takeoff_btn, self.land_btn):
-            btn.setFont(QFont(font_family, 12, QFont.Bold))
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {colors.card_color};
-                    color: {colors.text_color};
-                    border-radius: {border_radius};
-                    padding: 8px 14px;
-                }}
-                QPushButton:hover {{
-                    background: {colors.accent_color};
-                    color: white;
-                }}
-            """)
-
-        self.back_btn.clicked.connect(self.back_to_vehicle_requested.emit)
-        self.takeoff_btn.clicked.connect(self.takeoff_requested.emit)
-        self.land_btn.clicked.connect(self.landing_requested.emit)
-
-        layout.addWidget(self.back_btn)
-        layout.addStretch()
-        layout.addWidget(self.takeoff_btn)
-        layout.addWidget(self.land_btn)
-
-        return layout
+    def _connect_signals(self) -> None:
+        """Connect signals."""
+        self.theme_manager.theme_changed.connect(self._apply_theme)
+        self.telemetry_service.data_updated.connect(self._update_telemetry)
 
     def _update_telemetry(self, data: TelemetryData) -> None:
-        self.altitude_lcd.display(f"{data.altitude:05.1f}")
-        self.speed_lcd.display(f"{data.speed:05.1f}")
-        self.battery_progress.setValue(data.battery_level)
-        self.signal_progress.setValue(data.signal_strength)
-        self.horizon.update_attitude(data.roll, data.pitch)
-        self.climb.update_climb_rate(data.climb_rate)
+        """Update all displays with telemetry data."""
+        self._metrics_panel.update_telemetry(data)
+        self._telemetry_panel.update_telemetry(data)
 
-    def _on_theme_changed(self, colors: ColorScheme) -> None:
-        self.setStyleSheet(f"background-color: {colors.bg_color};")
-        if hasattr(self, "drone_video"):
-            self.drone_video.apply_theme(colors)
+    def _apply_theme(self, colors: Optional[ColorScheme] = None) -> None:
+        """Apply theme to drone page."""
+        if colors is None:
+            colors = self.theme_manager.get_current_colors()
 
+        font_family = self.platform_detector.get_font_family()
         border_radius = self.platform_detector.get_border_radius()
-        for btn in (self.back_btn, self.takeoff_btn, self.land_btn):
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {colors.card_color};
-                    color: {colors.text_color};
-                    border-radius: {border_radius};
-                    padding: 8px 14px;
-                }}
-                QPushButton:hover {{
-                    background: {colors.accent_color};
-                    color: white;
-                }}
-            """)
 
-        border_radius = self.platform_detector.get_border_radius()
-        for card in (self.flight_card, self.video_card, self.instruments_card):
-            card.apply_theme(colors, border_radius)
+        self.setStyleSheet(f"""
+            QWidget {{
+                background-color: {colors.bg_color};
+            }}
+            QScrollArea#drone_scroll {{
+                background-color: transparent;
+                border: none;
+            }}
+        """)
+
+        self._page_title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 24px;
+                font-weight: 700;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        self._page_subtitle.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_secondary};
+                font-family: {font_family};
+                font-size: 13px;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        # Apply to components
+        self._drone_status.apply_theme(colors, border_radius)
+        self._drone_camera.apply_theme(colors, font_family)
+        self._instruments_panel.apply_theme(colors, font_family)
+        self._metrics_panel.apply_theme(colors, font_family)
+        self._telemetry_panel.apply_theme(colors, font_family)

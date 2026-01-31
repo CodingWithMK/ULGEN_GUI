@@ -1,9 +1,11 @@
-"""Vehicle page for v2 UI."""
+"""Vehicle page for UI v2.1.
+
+Vehicle monitoring page with camera, thermal/radar sensors, battery, speed, and map.
+"""
 
 from __future__ import annotations
 
-from typing import Optional, Dict
-
+from typing import Optional
 
 from PySide6.QtWidgets import (
     QWidget,
@@ -14,524 +16,670 @@ from PySide6.QtWidgets import (
     QFrame,
     QScrollArea,
     QSizePolicy,
-    QListWidget,
-    QListWidgetItem,
     QProgressBar,
 )
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPainter, QColor, QPen, QBrush
 
 from ulgen.core.theme import ThemeManager, ColorScheme
 from ulgen.utils.platform import PlatformDetector
+from ulgen.services.system_monitor import SystemMonitorService, SystemMetrics
 from ulgen.models.telemetry import TelemetryService, TelemetryData
-from ulgen.ui.components.cards import ResponsiveCard, create_card_with_theme
-from ulgen.ui.widgets.video_feed import VideoFeedWidget
+from ulgen.ui_v2.components.cards import Card, TitledCard, MetricCard, StatusCard
+
+
+class SensorGauge(QWidget):
+    """Circular gauge for sensor data display."""
+
+    def __init__(
+        self,
+        title: str,
+        unit: str = "",
+        min_val: float = 0,
+        max_val: float = 100,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
+        self._title = title
+        self._unit = unit
+        self._min = min_val
+        self._max = max_val
+        self._value = 0.0
+
+        self.setMinimumSize(150, 175)
+
+        self._colors: Optional[ColorScheme] = None
+        self._font_family = "Arial"
+
+    def set_value(self, value: float) -> None:
+        """Set gauge value."""
+        self._value = max(self._min, min(self._max, value))
+        self.update()
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme to gauge."""
+        self._colors = colors
+        self._font_family = font_family
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        """Paint the gauge."""
+        if not self._colors:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        width = self.width()
+        height = self.height()
+
+        # Gauge area
+        gauge_size = min(width, height - 30)
+        gauge_x = (width - gauge_size) // 2
+        gauge_y = 5
+
+        center_x = gauge_x + gauge_size // 2
+        center_y = gauge_y + gauge_size // 2
+        radius = gauge_size // 2 - 10
+
+        # Background arc
+        painter.setPen(QPen(QColor(self._colors.card_border), 8))
+        painter.drawArc(
+            center_x - radius,
+            center_y - radius,
+            radius * 2,
+            radius * 2,
+            225 * 16,
+            -270 * 16,
+        )
+
+        # Value arc
+        percentage = (self._value - self._min) / (self._max - self._min)
+        arc_angle = int(-270 * percentage)
+        painter.setPen(QPen(QColor(self._colors.primary_color), 8))
+        painter.drawArc(
+            center_x - radius,
+            center_y - radius,
+            radius * 2,
+            radius * 2,
+            225 * 16,
+            arc_angle * 16,
+        )
+
+        # Value text
+        painter.setPen(QColor(self._colors.text_color))
+        painter.setFont(painter.font())
+        font = painter.font()
+        font.setPointSize(20)
+        font.setBold(True)
+        painter.setFont(font)
+
+        value_text = f"{self._value:.1f}"
+        text_rect = painter.fontMetrics().boundingRect(value_text)
+        painter.drawText(
+            center_x - text_rect.width() // 2,
+            center_y + text_rect.height() // 4,
+            value_text,
+        )
+
+        # Unit text
+        font.setPointSize(11)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor(self._colors.text_secondary))
+        painter.drawText(
+            center_x - painter.fontMetrics().horizontalAdvance(self._unit) // 2,
+            center_y + 24,
+            self._unit,
+        )
+
+        # Title text
+        font.setPointSize(12)
+        painter.setFont(font)
+        painter.drawText(
+            center_x - painter.fontMetrics().horizontalAdvance(self._title) // 2,
+            height - 5,
+            self._title,
+        )
+
+
+class MapWidget(QFrame):
+    """Simple map placeholder widget."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
+        self.setObjectName("map_widget")
+        self.setMinimumSize(250, 250)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        # Header
+        self._title = QLabel("Vehicle Location")
+        self._title.setObjectName("map_title")
+        layout.addWidget(self._title)
+
+        # Coordinates
+        self._coords = QLabel("Lat: 41.0082  Lon: 28.9784")
+        self._coords.setObjectName("map_coords")
+        layout.addWidget(self._coords)
+
+        # Map area placeholder
+        self._map_area = QFrame()
+        self._map_area.setObjectName("map_area")
+        self._map_area.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+
+        map_layout = QVBoxLayout(self._map_area)
+        map_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        placeholder = QLabel("Map View\n(Integration pending)")
+        placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder.setObjectName("map_placeholder")
+        map_layout.addWidget(placeholder)
+
+        layout.addWidget(self._map_area, 1)
+
+    def set_coordinates(self, lat: float, lon: float) -> None:
+        """Update displayed coordinates."""
+        self._coords.setText(f"Lat: {lat:.4f}  Lon: {lon:.4f}")
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme to map widget."""
+        self.setStyleSheet(f"""
+            QFrame#map_widget {{
+                background-color: {colors.card_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 8px;
+            }}
+        """)
+
+        self._title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 14px;
+                font-weight: 600;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        self._coords.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.primary_color};
+                font-family: {font_family};
+                font-size: 11px;
+                font-weight: 500;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        self._map_area.setStyleSheet(f"""
+            QFrame#map_area {{
+                background-color: {colors.bg_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 6px;
+            }}
+        """)
+
+        placeholder = self._map_area.findChild(QLabel, "map_placeholder")
+        if placeholder:
+            placeholder.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_secondary};
+                    font-family: {font_family};
+                    font-size: 12px;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+
+class CameraFeedWidget(QFrame):
+    """Camera feed display widget."""
+
+    def __init__(
+        self,
+        title: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+
+        self.setObjectName("camera_feed")
+        self.setMinimumSize(300, 200)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Header
+        header = QHBoxLayout()
+        header.setContentsMargins(12, 8, 12, 8)
+
+        self._title = QLabel(title)
+        self._title.setObjectName("feed_title")
+        header.addWidget(self._title)
+
+        header.addStretch()
+
+        self._status = QLabel("LIVE")
+        self._status.setObjectName("feed_status")
+        header.addWidget(self._status)
+
+        layout.addLayout(header)
+
+        # Video area
+        self._video_area = QFrame()
+        self._video_area.setObjectName("video_area")
+        self._video_area.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+
+        video_layout = QVBoxLayout(self._video_area)
+        video_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._placeholder = QLabel("No Video Feed")
+        self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        video_layout.addWidget(self._placeholder)
+
+        layout.addWidget(self._video_area, 1)
+
+    def apply_theme(self, colors: ColorScheme, font_family: str) -> None:
+        """Apply theme."""
+        self.setStyleSheet(f"""
+            QFrame#camera_feed {{
+                background-color: {colors.card_color};
+                border: 1px solid {colors.card_border};
+                border-radius: 8px;
+            }}
+        """)
+
+        self._title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 13px;
+                font-weight: 600;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        self._status.setStyleSheet(f"""
+            QLabel {{
+                color: #ffffff;
+                font-family: {font_family};
+                font-size: 9px;
+                font-weight: 700;
+                background-color: {colors.danger_color};
+                border-radius: 3px;
+                padding: 2px 6px;
+            }}
+        """)
+
+        self._video_area.setStyleSheet(f"""
+            QFrame#video_area {{
+                background-color: #000000;
+                border: none;
+                border-radius: 0 0 8px 8px;
+            }}
+        """)
+
+        self._placeholder.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_secondary};
+                font-family: {font_family};
+                font-size: 14px;
+                border: none;
+                background: transparent;
+            }}
+        """)
 
 
 class VehiclePage(QWidget):
-    """Vehicle overview page with video, telemetry, and diagnostics."""
+    """Vehicle monitoring page."""
 
     def __init__(
         self,
         theme_manager: ThemeManager,
         platform_detector: PlatformDetector,
-        telemetry_service: Optional[TelemetryService] = None,
+        system_monitor: SystemMonitorService,
+        telemetry_service: TelemetryService,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+
         self.theme_manager = theme_manager
         self.platform_detector = platform_detector
+        self.system_monitor = system_monitor
         self.telemetry_service = telemetry_service
 
         self._setup_ui()
-
-        if self.theme_manager:
-            self.theme_manager.theme_changed.connect(self._on_theme_changed)
-        if self.telemetry_service:
-            self.telemetry_service.data_updated.connect(self._update_telemetry)
+        self._connect_signals()
+        self._apply_theme()
 
     def _setup_ui(self) -> None:
-        colors = self.theme_manager.get_current_colors()
-        self.setStyleSheet(f"background-color: {colors.bg_color};")
-
+        """Setup vehicle page UI."""
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setFrameShape(QFrame.NoFrame)
+        # Scrollable content
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setObjectName("vehicle_scroll")
 
-        content_widget = QWidget()
-        content_layout = QVBoxLayout(content_widget)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(24, 24, 24, 24)
         content_layout.setSpacing(20)
 
-        content_layout.addLayout(self._create_topbar())
-        content_layout.addLayout(self._create_hardware_navbar())
-        content_layout.addLayout(self._create_main_grid())
+        # Page header
+        header = QHBoxLayout()
 
-        scroll_area.setWidget(content_widget)
-        main_layout.addWidget(scroll_area)
+        title_section = QVBoxLayout()
+        title_section.setSpacing(4)
 
-    def _create_topbar(self) -> QHBoxLayout:
-        colors = self.theme_manager.get_current_colors()
-        font_family = self.platform_detector.get_font_family()
+        self._page_title = QLabel("Vehicle")
+        self._page_title.setObjectName("page_title")
+        title_section.addWidget(self._page_title)
 
-        platform_info = self.platform_detector.get_platform_info()
+        self._page_subtitle = QLabel("Vehicle status, sensors, and location")
+        self._page_subtitle.setObjectName("page_subtitle")
+        title_section.addWidget(self._page_subtitle)
 
-        bar = QHBoxLayout()
-        bar.setContentsMargins(0, 0, 0, 8)
+        header.addLayout(title_section)
+        header.addStretch()
 
-        title = QLabel("VEHICLE OVERVIEW")
-        title.setFont(QFont(font_family, 22, QFont.Bold))
-        title.setStyleSheet(f"color: {colors.primary_color}; border: none;")
+        # Status indicator
+        self._vehicle_status = StatusCard("Status", "Connected", True)
+        header.addWidget(self._vehicle_status)
 
-        subtitle = QLabel("Real-time vehicle status and diagnostics")
-        subtitle.setFont(QFont(font_family, 12))
-        subtitle.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
+        content_layout.addLayout(header)
 
-        system_label = QLabel(f"Raspberry Pi 5 • {platform_info[0]}")
-        system_label.setFont(QFont(font_family, 11))
-        system_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
+        # Main content grid
+        main_grid = QHBoxLayout()
+        main_grid.setSpacing(20)
 
-        left = QVBoxLayout()
-        left.setSpacing(2)
-        left.addWidget(title)
-        left.addWidget(subtitle)
-        left.addWidget(system_label)
+        # Left column (cameras + sensors)
+        left_column = QVBoxLayout()
+        left_column.setSpacing(16)
 
-        bar.addLayout(left)
-        bar.addStretch()
+        # Vehicle camera
+        self._vehicle_camera = CameraFeedWidget("Vehicle Camera")
+        left_column.addWidget(self._vehicle_camera)
 
-        right = QVBoxLayout()
-        right.setSpacing(6)
+        # Thermal camera
+        self._thermal_camera = CameraFeedWidget("Thermal Camera")
+        left_column.addWidget(self._thermal_camera)
 
-        status = QLabel("🟢 Online")
-        status.setFont(QFont(font_family, 12))
-        status.setStyleSheet(f"color: {colors.success_color}; border: none;")
+        main_grid.addLayout(left_column, 2)
 
-        self.ai_chip = QLabel("AI LINK • STABLE")
-        self.ai_chip.setFont(QFont(font_family, 10, QFont.Bold))
-        self.ai_chip.setStyleSheet(f"""
-            QLabel {{
-                color: {colors.text_color};
-                background: {colors.card_color};
-                border: 1px solid {colors.card_border};
-                border-radius: 10px;
-                padding: 4px 10px;
-            }}
-        """)
+        # Center column (sensors + vehicle metrics)
+        center_column = QVBoxLayout()
+        center_column.setSpacing(16)
 
-        right.addWidget(status, 0, Qt.AlignRight)
-        right.addWidget(self.ai_chip, 0, Qt.AlignRight)
+        # Sensor panel
+        sensor_frame = QFrame()
+        sensor_frame.setObjectName("sensor_panel")
+        sensor_layout = QVBoxLayout(sensor_frame)
+        sensor_layout.setContentsMargins(16, 16, 16, 16)
+        sensor_layout.setSpacing(12)
 
-        bar.addLayout(right)
+        sensor_title = QLabel("Radar Sensors")
+        sensor_title.setObjectName("sensor_title")
+        sensor_layout.addWidget(sensor_title)
 
-        return bar
+        sensors_row = QHBoxLayout()
+        sensors_row.setSpacing(20)
 
-    def _create_hardware_navbar(self) -> QHBoxLayout:
-        colors = self.theme_manager.get_current_colors()
-        font_family = self.platform_detector.get_font_family()
-        border_radius = self.platform_detector.get_border_radius()
+        self._radar1_gauge = SensorGauge("Front Radar", "m", 0, 50)
+        self._radar2_gauge = SensorGauge("Rear Radar", "m", 0, 50)
 
-        self.hardware_bar = QFrame()
-        self.hardware_bar.setStyleSheet(f"""
-            QFrame {{
-                background: {colors.card_color};
-                border: 1px solid {colors.card_border};
-                border-radius: {border_radius};
-            }}
-        """)
+        sensors_row.addWidget(self._radar1_gauge)
+        sensors_row.addWidget(self._radar2_gauge)
 
-        layout = QHBoxLayout(self.hardware_bar)
-        layout.setContentsMargins(16, 10, 16, 10)
-        layout.setSpacing(16)
+        sensor_layout.addLayout(sensors_row)
+        center_column.addWidget(sensor_frame)
 
-        self.hardware_title = QLabel("Raspberry Pi 5 • Hardware")
-        self.hardware_title.setFont(QFont(font_family, 12, QFont.Bold))
-        self.hardware_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        layout.addWidget(self.hardware_title)
+        # Vehicle metrics
+        metrics_frame = QFrame()
+        metrics_frame.setObjectName("metrics_panel")
+        metrics_layout = QVBoxLayout(metrics_frame)
+        metrics_layout.setContentsMargins(16, 16, 16, 16)
+        metrics_layout.setSpacing(12)
 
-        layout.addStretch()
+        metrics_title = QLabel("Vehicle Metrics")
+        metrics_title.setObjectName("metrics_title")
+        metrics_layout.addWidget(metrics_title)
 
-        self.hw_metric_values: Dict[str, QLabel] = {}
-        self.hw_metric_chips: Dict[str, QFrame] = {}
-        metrics = [
-            ("battery", "Battery", "--%"),
-            ("cpu_temp", "CPU Temp", "--°C"),
-            ("cpu_load", "CPU Load", "--%"),
-            ("memory", "Memory", "--%"),
-            ("disk", "Disk", "--%"),
-        ]
-        for key, label_text, value_text in metrics:
-            chip, value_label = self._create_metric_chip(label_text, value_text, colors)
-            self.hw_metric_values[key] = value_label
-            self.hw_metric_chips[key] = chip
-            layout.addWidget(chip)
+        # Battery
+        battery_layout = QVBoxLayout()
+        battery_layout.setSpacing(4)
 
-        self._start_hardware_timer()
+        battery_header = QHBoxLayout()
+        battery_label = QLabel("Battery")
+        battery_label.setObjectName("battery_label")
+        self._battery_value = QLabel("85%")
+        self._battery_value.setObjectName("battery_value")
+        battery_header.addWidget(battery_label)
+        battery_header.addStretch()
+        battery_header.addWidget(self._battery_value)
+        battery_layout.addLayout(battery_header)
 
-        container = QHBoxLayout()
-        container.addWidget(self.hardware_bar)
-        return container
+        self._battery_bar = QProgressBar()
+        self._battery_bar.setObjectName("battery_bar")
+        self._battery_bar.setRange(0, 100)
+        self._battery_bar.setValue(85)
+        self._battery_bar.setTextVisible(False)
+        self._battery_bar.setFixedHeight(8)
+        battery_layout.addWidget(self._battery_bar)
 
-    def _create_metric_chip(
-        self, label_text: str, value_text: str, colors: ColorScheme
-    ) -> tuple[QFrame, QLabel]:
-        font_family = self.platform_detector.get_font_family()
-        border_radius = self.platform_detector.get_border_radius()
+        metrics_layout.addLayout(battery_layout)
 
-        chip = QFrame()
-        chip.setStyleSheet(f"""
-            QFrame {{
-                background: {colors.bg_color};
-                border: 1px solid {colors.card_border};
-                border-radius: {border_radius};
-            }}
-        """)
-        chip_layout = QVBoxLayout(chip)
-        chip_layout.setContentsMargins(10, 6, 10, 6)
-        chip_layout.setSpacing(2)
+        # Speed
+        speed_layout = QHBoxLayout()
+        speed_label = QLabel("Speed")
+        speed_label.setObjectName("speed_label")
+        self._speed_value = QLabel("32.5 km/h")
+        self._speed_value.setObjectName("speed_value")
+        speed_layout.addWidget(speed_label)
+        speed_layout.addStretch()
+        speed_layout.addWidget(self._speed_value)
+        metrics_layout.addLayout(speed_layout)
 
-        label = QLabel(label_text.upper())
-        label.setFont(QFont(font_family, 9, QFont.Bold))
-        label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
+        # Temperature
+        temp_layout = QHBoxLayout()
+        temp_label = QLabel("Engine Temp")
+        temp_label.setObjectName("temp_label")
+        self._temp_value = QLabel("78°C")
+        self._temp_value.setObjectName("temp_value")
+        temp_layout.addWidget(temp_label)
+        temp_layout.addStretch()
+        temp_layout.addWidget(self._temp_value)
+        metrics_layout.addLayout(temp_layout)
 
-        value = QLabel(value_text)
-        value.setFont(QFont(font_family, 12, QFont.Bold))
-        value.setStyleSheet(f"color: {colors.primary_color}; border: none;")
+        center_column.addWidget(metrics_frame)
+        center_column.addStretch()
 
-        chip_layout.addWidget(label)
-        chip_layout.addWidget(value)
+        main_grid.addLayout(center_column, 1)
 
-        return chip, value
+        # Right column (map)
+        right_column = QVBoxLayout()
+        right_column.setSpacing(16)
 
-    def _start_hardware_timer(self) -> None:
-        if hasattr(self, "hardware_timer"):
-            return
+        self._map = MapWidget()
+        right_column.addWidget(self._map)
+        right_column.addStretch()
 
-        self.hardware_timer = QTimer(self)
-        self.hardware_timer.timeout.connect(self._refresh_hardware_metrics)
-        self.hardware_timer.start(2000)
-        self._refresh_hardware_metrics()
+        main_grid.addLayout(right_column, 1)
 
-    def _refresh_hardware_metrics(self) -> None:
-        snapshot = self.platform_detector.get_hardware_snapshot()
-        self._update_metric_value("battery", snapshot.battery_percent, "{value}%")
-        self._update_metric_value("cpu_temp", snapshot.cpu_temp_c, "{value:.1f}°C")
-        self._update_metric_value("cpu_load", snapshot.cpu_load_percent, "{value:.0f}%")
-        self._update_metric_value(
-            "memory", snapshot.memory_used_percent, "{value:.0f}%"
-        )
-        self._update_metric_value("disk", snapshot.disk_used_percent, "{value:.0f}%")
-        if hasattr(self, "hardware_title"):
-            device = self.platform_detector.get_device_model()
-            self.hardware_title.setText(f"{device} • Hardware")
+        content_layout.addLayout(main_grid, 1)
 
-    def _update_metric_value(self, key: str, value: Optional[float], fmt: str) -> None:
-        if not hasattr(self, "hw_metric_values"):
-            return
-        label = self.hw_metric_values.get(key)
-        if label is None:
-            return
-        if value is None:
-            label.setText("--")
-        else:
-            label.setText(fmt.format(value=value))
+        scroll.setWidget(content)
+        main_layout.addWidget(scroll)
 
-    def _create_main_grid(self) -> QGridLayout:
-        colors = self.theme_manager.get_current_colors()
-        border_radius = self.platform_detector.get_border_radius()
-        font_family = self.platform_detector.get_font_family()
-
-        grid = QGridLayout()
-        grid.setSpacing(20)
-
-        # Video card
-        self.video_card = create_card_with_theme(ResponsiveCard, colors, border_radius)
-        video_layout = QVBoxLayout()
-        video_title = QLabel("Live Vehicle Feed")
-        video_title.setFont(QFont(font_family, 14, QFont.Bold))
-        video_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        self.vehicle_video = VideoFeedWidget(bg_color=colors.card_color)
-        video_layout.addWidget(video_title)
-        video_layout.addWidget(self.vehicle_video)
-        self.video_card.add_layout(video_layout)
-
-        # Telemetry summary card (larger, widget-based)
-        self.telemetry_card = create_card_with_theme(
-            ResponsiveCard, colors, border_radius
-        )
-        telem_layout = QVBoxLayout()
-        telem_title = QLabel("Vehicle Status")
-        telem_title.setFont(QFont(font_family, 15, QFont.Bold))
-        telem_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        telem_layout.addWidget(telem_title)
-
-        stats_grid = QGridLayout()
-        stats_grid.setSpacing(12)
-
-        self.altitude_label = QLabel("ALTITUDE")
-        self.altitude_label.setFont(QFont(font_family, 10, QFont.Bold))
-        self.altitude_label.setStyleSheet(
-            f"color: {colors.text_secondary}; border: none;"
-        )
-        self.altitude_value = QLabel("-- m")
-        self.altitude_value.setFont(QFont(font_family, 20, QFont.Bold))
-        self.altitude_value.setStyleSheet(
-            f"color: {colors.primary_color}; border: none;"
-        )
-
-        self.speed_label = QLabel("SPEED")
-        self.speed_label.setFont(QFont(font_family, 10, QFont.Bold))
-        self.speed_label.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
-        self.speed_value = QLabel("-- km/s")
-        self.speed_value.setFont(QFont(font_family, 20, QFont.Bold))
-        self.speed_value.setStyleSheet(f"color: {colors.info_color}; border: none;")
-
-        stats_grid.addWidget(self.altitude_label, 0, 0)
-        stats_grid.addWidget(self.altitude_value, 1, 0)
-        stats_grid.addWidget(self.speed_label, 0, 1)
-        stats_grid.addWidget(self.speed_value, 1, 1)
-
-        self.battery_label = QLabel("BATTERY")
-        self.battery_label.setFont(QFont(font_family, 10, QFont.Bold))
-        self.battery_label.setStyleSheet(
-            f"color: {colors.text_secondary}; border: none;"
-        )
-        self.battery_progress = QProgressBar()
-        self.battery_progress.setRange(0, 100)
-        self.battery_progress.setValue(0)
-        self.battery_progress.setFormat("%p%")
-        self.battery_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background: {colors.bg_color};
-                border: none;
-                border-radius: 6px;
-                text-align: center;
-                height: 22px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #43a047, stop:1 #66bb6a);
-                border-radius: 6px;
-            }}
-        """)
-
-        self.signal_label = QLabel("SIGNAL")
-        self.signal_label.setFont(QFont(font_family, 10, QFont.Bold))
-        self.signal_label.setStyleSheet(
-            f"color: {colors.text_secondary}; border: none;"
-        )
-        self.signal_progress = QProgressBar()
-        self.signal_progress.setRange(0, 100)
-        self.signal_progress.setValue(0)
-        self.signal_progress.setFormat("%p%")
-        self.signal_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background: {colors.bg_color};
-                border: none;
-                border-radius: 6px;
-                text-align: center;
-                height: 22px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1976d2, stop:1 #42a5f5);
-                border-radius: 6px;
-            }}
-        """)
-
-        if hasattr(self, "ai_chip"):
-            self.ai_chip.setStyleSheet(f"""
-                QLabel {{
-                    color: {colors.text_color};
-                    background: {colors.card_color};
-                    border: 1px solid {colors.card_border};
-                    border-radius: 10px;
-                    padding: 4px 10px;
-                }}
-            """)
-
-        stats_grid.addWidget(self.battery_label, 2, 0)
-        stats_grid.addWidget(self.battery_progress, 3, 0)
-        stats_grid.addWidget(self.signal_label, 2, 1)
-        stats_grid.addWidget(self.signal_progress, 3, 1)
-
-        telem_layout.addLayout(stats_grid)
-        telem_layout.addStretch()
-        self.telemetry_card.add_layout(telem_layout)
-
-        # Diagnostics card
-        self.diagnostics_card = create_card_with_theme(
-            ResponsiveCard, colors, border_radius
-        )
-        diag_layout = QVBoxLayout()
-        diag_title = QLabel("Diagnostics")
-        diag_title.setFont(QFont(font_family, 14, QFont.Bold))
-        diag_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        diag_layout.addWidget(diag_title)
-
-        self.diag_list = QListWidget()
-        self.diag_list.setStyleSheet(f"""
-            QListWidget {{
-                background: {colors.card_color};
-                color: {colors.text_secondary};
-                border: none;
-            }}
-        """)
-        for item in [
-            "Motor temp normal",
-            "Battery health OK",
-            "GPS lock stable",
-            "No active faults",
-        ]:
-            QListWidgetItem(item, self.diag_list)
-        diag_layout.addWidget(self.diag_list)
-        self.diagnostics_card.add_layout(diag_layout)
-
-        # Mission card
-        self.mission_card = create_card_with_theme(
-            ResponsiveCard, colors, border_radius
-        )
-        mission_layout = QVBoxLayout()
-        mission_title = QLabel("Mission Queue")
-        mission_title.setFont(QFont(font_family, 14, QFont.Bold))
-        mission_title.setStyleSheet(f"color: {colors.text_color}; border: none;")
-        mission_layout.addWidget(mission_title)
-
-        self.mission_list = QListWidget()
-        self.mission_list.setStyleSheet(f"""
-            QListWidget {{
-                background: {colors.card_color};
-                color: {colors.text_secondary};
-                border: none;
-            }}
-        """)
-        for item in [
-            "Route A - Pending",
-            "Survey B - Ready",
-            "Return to Base - Scheduled",
-        ]:
-            QListWidgetItem(item, self.mission_list)
-        mission_layout.addWidget(self.mission_list)
-        self.mission_card.add_layout(mission_layout)
-
-        # Place in grid
-        grid.addWidget(self.video_card, 0, 0, 2, 6)
-        grid.addWidget(self.telemetry_card, 0, 6, 1, 3)
-        grid.addWidget(self.diagnostics_card, 1, 6, 1, 3)
-        grid.addWidget(self.mission_card, 0, 9, 2, 3)
-
-        for col in range(12):
-            grid.setColumnStretch(col, 1)
-
-        return grid
+    def _connect_signals(self) -> None:
+        """Connect signals."""
+        self.theme_manager.theme_changed.connect(self._apply_theme)
+        self.telemetry_service.data_updated.connect(self._update_telemetry)
 
     def _update_telemetry(self, data: TelemetryData) -> None:
-        self.altitude_value.setText(f"{data.altitude:.1f} m")
-        self.speed_value.setText(f"{data.speed:.1f} km/s")
-        self.battery_progress.setValue(data.battery_level)
-        self.signal_progress.setValue(data.signal_strength)
+        """Update vehicle displays with telemetry data."""
+        # Use mock data for vehicle-specific values
+        self._battery_value.setText(f"{data.battery_level}%")
+        self._battery_bar.setValue(data.battery_level)
+        self._speed_value.setText(f"{data.speed:.1f} km/h")
 
-    def _on_theme_changed(self, colors: ColorScheme) -> None:
-        self.setStyleSheet(f"background-color: {colors.bg_color};")
-        if hasattr(self, "vehicle_video"):
-            self.vehicle_video.apply_theme(colors)
+        # Radar sensors (simulated)
+        import random
 
+        self._radar1_gauge.set_value(random.uniform(5, 25))
+        self._radar2_gauge.set_value(random.uniform(8, 30))
+
+    def _apply_theme(self, colors: Optional[ColorScheme] = None) -> None:
+        """Apply theme to vehicle page."""
+        if colors is None:
+            colors = self.theme_manager.get_current_colors()
+
+        font_family = self.platform_detector.get_font_family()
         border_radius = self.platform_detector.get_border_radius()
-        for card in (
-            self.video_card,
-            self.telemetry_card,
-            self.diagnostics_card,
-            self.mission_card,
-        ):
-            card.apply_theme(colors, border_radius)
 
-        for lbl in (
-            self.altitude_label,
-            self.speed_label,
-            self.battery_label,
-            self.signal_label,
-        ):
-            lbl.setStyleSheet(f"color: {colors.text_secondary}; border: none;")
-
-        self.altitude_value.setStyleSheet(
-            f"color: {colors.primary_color}; border: none;"
-        )
-        self.speed_value.setStyleSheet(f"color: {colors.info_color}; border: none;")
-
-        self.battery_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background: {colors.bg_color};
+        self.setStyleSheet(f"""
+            QWidget {{
+                background-color: {colors.bg_color};
+            }}
+            QScrollArea#vehicle_scroll {{
+                background-color: transparent;
                 border: none;
-                border-radius: 6px;
-                text-align: center;
-                height: 22px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #43a047, stop:1 #66bb6a);
-                border-radius: 6px;
-            }}
-        """)
-        self.signal_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background: {colors.bg_color};
-                border: none;
-                border-radius: 6px;
-                text-align: center;
-                height: 22px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1976d2, stop:1 #42a5f5);
-                border-radius: 6px;
             }}
         """)
 
-        self.diag_list.setStyleSheet(f"""
-            QListWidget {{
-                background: {colors.card_color};
+        self._page_title.setStyleSheet(f"""
+            QLabel {{
+                color: {colors.text_color};
+                font-family: {font_family};
+                font-size: 24px;
+                font-weight: 700;
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        self._page_subtitle.setStyleSheet(f"""
+            QLabel {{
                 color: {colors.text_secondary};
+                font-family: {font_family};
+                font-size: 13px;
                 border: none;
-            }}
-        """)
-        self.mission_list.setStyleSheet(f"""
-            QListWidget {{
-                background: {colors.card_color};
-                color: {colors.text_secondary};
-                border: none;
+                background: transparent;
             }}
         """)
 
-        if hasattr(self, "hardware_bar"):
-            self.hardware_bar.setStyleSheet(f"""
-                QFrame {{
-                    background: {colors.card_color};
+        # Apply to components
+        self._vehicle_status.apply_theme(colors, border_radius)
+        self._vehicle_camera.apply_theme(colors, font_family)
+        self._thermal_camera.apply_theme(colors, font_family)
+        self._map.apply_theme(colors, font_family)
+        self._radar1_gauge.apply_theme(colors, font_family)
+        self._radar2_gauge.apply_theme(colors, font_family)
+
+        # Sensor panel
+        sensor_panel = self.findChild(QFrame, "sensor_panel")
+        if sensor_panel:
+            sensor_panel.setStyleSheet(f"""
+                QFrame#sensor_panel {{
+                    background-color: {colors.card_color};
                     border: 1px solid {colors.card_border};
-                    border-radius: {border_radius};
+                    border-radius: 8px;
                 }}
             """)
 
-        if hasattr(self, "hardware_title"):
-            self.hardware_title.setStyleSheet(
-                f"color: {colors.text_color}; border: none;"
-            )
+        sensor_title = self.findChild(QLabel, "sensor_title")
+        if sensor_title:
+            sensor_title.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_color};
+                    font-family: {font_family};
+                    font-size: 14px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
 
-        if hasattr(self, "hw_metric_chips"):
-            for key, chip in self.hw_metric_chips.items():
-                chip.setStyleSheet(f"""
-                    QFrame {{
-                        background: {colors.bg_color};
-                        border: 1px solid {colors.card_border};
-                        border-radius: {border_radius};
+        # Metrics panel
+        metrics_panel = self.findChild(QFrame, "metrics_panel")
+        if metrics_panel:
+            metrics_panel.setStyleSheet(f"""
+                QFrame#metrics_panel {{
+                    background-color: {colors.card_color};
+                    border: 1px solid {colors.card_border};
+                    border-radius: 8px;
+                }}
+            """)
+
+        metrics_title = self.findChild(QLabel, "metrics_title")
+        if metrics_title:
+            metrics_title.setStyleSheet(f"""
+                QLabel {{
+                    color: {colors.text_color};
+                    font-family: {font_family};
+                    font-size: 14px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                }}
+            """)
+
+        # Labels
+        for name in ["battery_label", "speed_label", "temp_label"]:
+            label = self.findChild(QLabel, name)
+            if label:
+                label.setStyleSheet(f"""
+                    QLabel {{
+                        color: {colors.text_secondary};
+                        font-family: {font_family};
+                        font-size: 14px;
+                        border: none;
+                        background: transparent;
                     }}
                 """)
-            for key, value_label in self.hw_metric_values.items():
-                value_label.setStyleSheet(
-                    f"color: {colors.primary_color}; border: none;"
-                )
-            for chip in self.hw_metric_chips.values():
-                labels = chip.findChildren(QLabel)
-                if labels:
-                    labels[0].setStyleSheet(
-                        f"color: {colors.text_secondary}; border: none;"
-                    )
+
+        # Values
+        for name in ["battery_value", "speed_value", "temp_value"]:
+            label = self.findChild(QLabel, name)
+            if label:
+                label.setStyleSheet(f"""
+                    QLabel {{
+                        color: {colors.text_color};
+                        font-family: {font_family};
+                        font-size: 18px;
+                        font-weight: 600;
+                        border: none;
+                        background: transparent;
+                    }}
+                """)
+
+        # Battery bar
+        self._battery_bar.setStyleSheet(f"""
+            QProgressBar {{
+                background-color: {colors.bg_color};
+                border: none;
+                border-radius: 4px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {colors.success_color};
+                border-radius: 4px;
+            }}
+        """)
